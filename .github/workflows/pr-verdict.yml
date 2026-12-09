@@ -198,6 +198,8 @@ jobs:
                   pull_number: evidence.pr.number,
                 });
                 if (pr.state !== 'open') verdict.blockReasons.push(`Pull request is ${pr.state}.`);
+                // Agents must open PRs as a bot (GitHub App); a personal login is an accidental fallback.
+                if (pr.user?.type !== 'Bot') verdict.blockReasons.push('PR was opened with a personal login; open a new PR as the bot.');
                 if (pr.head.sha !== evidence.pr.headSha) verdict.blockReasons.push('Pull request head SHA changed after review.');
                 if (context.payload.workflow_run.head_sha !== evidence.pr.headSha) {
                   verdict.blockReasons.push('Evidence revision does not match the source workflow run.');
