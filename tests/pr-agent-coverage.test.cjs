@@ -52,19 +52,12 @@ test('vendor glob matches raw paths and includes newline characters', () => {
   assert.equal(coverage.filtered.find(entry => entry.file === 'dir\\package-lock.json').reason, 'auto-generated');
 });
 
-test('skipped lockfile changes and renames require current-head owner approval', async () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/pr-verdict.yml'), 'utf8');
-  const start = workflow.indexOf('                let lockfileSkip = false;');
-  const end = workflow.indexOf("                if (reviewStatus === 'completed')", start);
-  assert.ok(start >= 0 && end > start, 'skip verification and owner approval guard are missing');
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const execute = new AsyncFunction('github', 'context', 'process', 'evidence', 'verdict', 'prFileList', 'reviewStatus', 'require', workflow.slice(start, end));
+test('skipped lockfile changes and renames require current-head owner approval', () => {
+  const { evaluateCoverage, evaluateOwnerApproval } = require('../.github/scripts/verdict-policy.cjs');
   const current = 'a'.repeat(40);
   for (const prFileList of [
     [{ filename: 'nested/bun.lock', status: 'modified' }],
-    [{ filename: 'flake.lock', status: 'removed' }],
+    [{ filename: 'flake.lock', status: 'removed' }, { filename: '.gitignore', status: 'modified' }],
     [{ filename: 'vendor/Package.resolved', status: 'modified' }],
     [{ filename: 'custom.lockb', status: 'modified' }],
     ...['package-lock.json', 'bun.lock', 'nested/flake.lock', 'custom.lock', 'custom.lockb', 'Package.resolved', 'Cartfile.resolved', 'go.work.sum'].map(previous_filename =>
@@ -75,28 +68,23 @@ test('skipped lockfile changes and renames require current-head owner approval',
       externalReview: { reason: 'no-reviewable-files', coverage: classifyPrFiles(prFileList) },
     };
     assert.deepEqual(evidence.externalReview.coverage.reviewable, []);
+    const coverage = evaluateCoverage({
+      evidence, reviewStatus: 'skipped', prFileList, loadCoverage: () => ({ classifyPrFiles, isLockfilePath }),
+    });
+    assert.deepEqual(coverage.blockReasons, [], JSON.stringify(prFileList));
     for (const approved of [false, true]) {
-      const verdict = { blockReasons: [] };
       const reviews = approved ? [{ user: { login: 'owner', type: 'User' }, state: 'APPROVED', commit_id: current }] : [];
-      const github = { rest: { pulls: { listReviews() {} } }, paginate: async () => reviews };
-      await execute(github, { repo: { owner: 'org', repo: 'repo' } }, { env: { OWNER_APPROVER_LOGIN: 'owner' } },
-        evidence, verdict, prFileList, 'skipped', () => ({ classifyPrFiles, isLockfilePath }));
-      assert.equal(verdict.blockReasons.length === 0, approved, JSON.stringify(prFileList));
-      if (!approved) assert.match(verdict.blockReasons[0], /dependency lockfiles/);
+      const reasons = evaluateOwnerApproval({
+        prFileList, lockfileSkip: coverage.lockfileSkip, reviews, ownerLogin: 'owner', headSha: current,
+      });
+      assert.equal(reasons.length === 0, approved, JSON.stringify(prFileList));
+      if (!approved) assert.match(reasons[0], /dependency lockfiles/);
     }
   }
 });
 
-test('lockfile skip requires the effective human owner approval on the current head', async () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/pr-verdict.yml'), 'utf8');
-  const start = workflow.indexOf('                if (lockfileSkip || prFileList.length >= 3000');
-  const end = workflow.indexOf("                if (reviewStatus === 'completed')", start);
-  assert.ok(start >= 0 && end > start, 'owner approval guard is missing');
-  const guard = workflow.slice(start, end);
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const execute = new AsyncFunction('github', 'context', 'process', 'evidence', 'verdict', 'prFileList', 'lockfileSkip', guard);
+test('lockfile skip requires the effective human owner approval on the current head', () => {
+  const { evaluateOwnerApproval } = require('../.github/scripts/verdict-policy.cjs');
   const current = 'a'.repeat(40);
   const review = (state, commit_id = current, type = 'User') => ({
     user: { login: 'owner', type }, state, commit_id,
@@ -111,11 +99,10 @@ test('lockfile skip requires the effective human owner approval on the current h
     { reviews: [review('APPROVED', current, 'Bot')], pass: false },
   ];
   for (const item of cases) {
-    const verdict = { blockReasons: [] };
-    const github = { rest: { pulls: { listReviews() {} } }, paginate: async () => item.reviews };
-    await execute(github, { repo: { owner: 'org', repo: 'repo' } },
-      { env: { OWNER_APPROVER_LOGIN: 'owner' } }, { pr: { number: 1, headSha: current } },
-      verdict, [{ filename: 'package-lock.json' }], true);
-    assert.equal(verdict.blockReasons.length === 0, item.pass, JSON.stringify(item.reviews));
+    const reasons = evaluateOwnerApproval({
+      prFileList: [{ filename: 'package-lock.json' }], lockfileSkip: true, reviews: item.reviews,
+      ownerLogin: 'owner', headSha: current,
+    });
+    assert.equal(reasons.length === 0, item.pass, JSON.stringify(item.reviews));
   }
 });
