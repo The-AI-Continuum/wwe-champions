@@ -150,136 +150,82 @@ jobs:
             };
 
             let evidence;
-            if (!evidencePath) {
-              verdict.blockReasons.push('External-review evidence artifact is missing.');
-            } else {
+            let malformed = false;
+            if (evidencePath) {
               try {
                 evidence = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
               } catch {
-                verdict.blockReasons.push('External-review evidence artifact is malformed.');
+                malformed = true;
               }
             }
-            if (context.payload.workflow_run.conclusion !== 'success') {
-              verdict.blockReasons.push(`External-review workflow conclusion: ${context.payload.workflow_run.conclusion}.`);
-            }
-            if (evidence && (evidence.sourceWorkflowRun !== context.payload.workflow_run.id ||
-                evidence.sourceRunAttempt !== context.payload.workflow_run.run_attempt)) {
-              verdict.blockReasons.push('External-review evidence does not match the source workflow run attempt.');
-            }
-            if (evidence && (evidence.pr?.number !== Number(process.env.PR_NUMBER) ||
-                evidence.pr?.headSha !== process.env.HEAD_SHA)) {
-              verdict.blockReasons.push('Evidence does not match the API-resolved source pull request.');
-            }
+            // Trusted default-branch policy module; pure, unit-tested in scripts/review-workflows/test.
+            const {
+              evaluateEvidence, evaluateLivePr, evaluateCoverage,
+              needsOwnerApproval, evaluateOwnerApproval,
+              evaluateLiveChecks, evaluatePublishedReview,
+            } =
+              require('./.github/scripts/verdict-policy.cjs');
+            const policy = evaluateEvidence({
+              evidence, missing: !evidencePath, malformed,
+              workflowRun: context.payload.workflow_run,
+              prNumber: process.env.PR_NUMBER, headSha: process.env.HEAD_SHA, requiredCheckNames,
+            });
+            verdict.blockReasons.push(...policy.blockReasons);
             if (evidence) {
               verdict.pr = evidence.pr;
-              verdict.phase2EvidenceSha256 = require('crypto')
-                .createHash('sha256').update(JSON.stringify(evidence)).digest('hex');
-              const checks = evidence.phase1?.checks;
-              const successfulChecks = Array.isArray(checks) && checks.length > 0 &&
-                checks.every(check => typeof check?.name === 'string' && check.name.length > 0 &&
-                  check.name === check.name.trim() && check.status === 'completed' && check.conclusion === 'success') &&
-                new Set(checks.map(check => check.name)).size === checks.length;
-              const exactCheckNames = successfulChecks && checks.length === requiredCheckNames.length &&
-                requiredCheckNames.every(name => checks.some(check => check.name === name));
-              // `skipped` is the recorded empty-coverage outcome: PR-Agent loaded no
-              // diff because every changed file is unreviewable. It is accepted only
-              // after this verifier recomputes the coverage independently below.
-              const reviewStatus = evidence.externalReview?.status;
-              if (!exactCheckNames || evidence.schemaVersion !== 1 || evidence.phase1?.verdict !== 'pass' ||
-                  (reviewStatus !== 'completed' && reviewStatus !== 'skipped') ||
-                  evidence.externalReview?.verdict !== 'pass' ||
-                  evidence.externalReview?.requestedModel !== 'openrouter/z-ai/glm-5.3-flash' ||
-                  evidence.verdict !== 'pass') {
-                verdict.blockReasons.push('External-review evidence does not contain a complete pass.');
-              } else {
+              verdict.phase2EvidenceSha256 = policy.phase2EvidenceSha256;
+              const reviewStatus = policy.reviewStatus;
+              if (policy.completePass) {
                 const { data: pr } = await github.rest.pulls.get({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   pull_number: evidence.pr.number,
                 });
-                if (pr.state !== 'open') verdict.blockReasons.push(`Pull request is ${pr.state}.`);
-                // Agents must open PRs as a bot (GitHub App); a personal login is an accidental fallback.
-                if (pr.user?.type !== 'Bot') verdict.blockReasons.push('PR was opened with a personal login; open a new PR as the bot.');
-                if (pr.head.sha !== evidence.pr.headSha) verdict.blockReasons.push('Pull request head SHA changed after review.');
-                if (context.payload.workflow_run.head_sha !== evidence.pr.headSha) {
-                  verdict.blockReasons.push('Evidence revision does not match the source workflow run.');
-                }
+                verdict.blockReasons.push(...evaluateLivePr({
+                  pr, evidence, workflowRun: context.payload.workflow_run,
+                }));
                 // The artifact is PR-controlled input. Independently recompute prerequisites
                 // and verify the published review rather than trusting its pass flags.
                 const liveChecks = await github.paginate(github.rest.checks.listForRef, {
                   owner: context.repo.owner, repo: context.repo.repo,
                   ref: evidence.pr.headSha, per_page: 100,
                 });
-                for (const name of requiredCheckNames) {
-                  const check = liveChecks.filter(check => check.name === name)
-                    .sort((a, b) => String(b.completed_at || b.started_at || '').localeCompare(String(a.completed_at || a.started_at || '')))[0];
-                  if (!check || check.status !== 'completed' || check.conclusion !== 'success') {
-                    verdict.blockReasons.push(`${name}: live required check is not completed/successful.`);
-                  }
-                }
+                verdict.blockReasons.push(...evaluateLiveChecks({
+                  liveChecks, requiredCheckNames,
+                }));
                 // A PR that changes .github/ ran its own workflows and review scripts, so its
                 // review evidence cannot vouch for itself: the repo owner must approve this head.
                 const prFileList = await github.paginate(github.rest.pulls.listFiles, {
                   ...context.repo, pull_number: evidence.pr.number, per_page: 100,
                 });
-                // The artifact is PR-controlled input: recompute empty coverage from the
-                // same API file list using the trusted default-branch classifier.
-                let lockfileSkip = false;
-                if (reviewStatus === 'skipped') {
-                  try {
-                    if (evidence.externalReview.reason !== 'no-reviewable-files') {
-                      throw new Error('Unknown empty-coverage reason');
-                    }
-                    if (prFileList.length >= 3000) throw new Error('PR file list is truncated');
-                    const { classifyPrFiles, isLockfilePath } = require('./.github/scripts/pr-agent-coverage.cjs');
-                    const trusted = classifyPrFiles(prFileList);
-                    const recorded = evidence.externalReview.coverage;
-                    if (trusted.changed.length === 0 || trusted.reviewable.length !== 0) {
-                      throw new Error('PR has reviewable files');
-                    }
-                    if (!recorded || recorded.prAgentVersion !== trusted.prAgentVersion ||
-                        JSON.stringify(recorded.changed) !== JSON.stringify(trusted.changed) ||
-                        JSON.stringify(recorded.reviewable) !== JSON.stringify(trusted.reviewable)) {
-                      throw new Error('Producer coverage does not match the trusted computation');
-                    }
-                    lockfileSkip = prFileList.some(file =>
-                      [file.filename, file.previous_filename].some(isLockfilePath));
-                  } catch {
-                    verdict.blockReasons.push('External review recorded empty coverage that this verifier cannot confirm.');
-                  }
-                }
-                if (lockfileSkip || prFileList.length >= 3000 || prFileList.some(file =>
-                    [file.filename, file.previous_filename].some(name => name?.startsWith('.github/')))) {
+                const coverage = evaluateCoverage({
+                  evidence, reviewStatus, prFileList,
+                  loadCoverage: () =>
+                    require('./.github/scripts/pr-agent-coverage.cjs'),
+                });
+                const { lockfileSkip } = coverage;
+                verdict.blockReasons.push(...coverage.blockReasons);
+                if (needsOwnerApproval({ prFileList, lockfileSkip })) {
                   const reviews = await github.paginate(github.rest.pulls.listReviews, {
                     ...context.repo, pull_number: evidence.pr.number, per_page: 100,
                   });
                   // Org-owned repos: the owner is an org that cannot review, so a variable names the human approver.
-                  const ownerLogin = process.env.OWNER_APPROVER_LOGIN || context.repo.owner;
-                  const ownerReview = reviews.filter(review => review.user?.login === ownerLogin &&
-                    review.state !== 'COMMENTED').pop();
-                  if (ownerReview?.user?.type !== 'User' || ownerReview.state !== 'APPROVED' || ownerReview.commit_id !== evidence.pr.headSha) {
-                    if (prFileList.length >= 3000 || prFileList.some(file =>
-                        [file.filename, file.previous_filename].some(name => name?.startsWith('.github/')))) {
-                      verdict.blockReasons.push(`This PR changes .github/ (workflows or review scripts): ${ownerLogin} must approve the current head, then re-run Independent Review.`);
-                    } else {
-                      verdict.blockReasons.push(`This PR changes only dependency lockfiles, which no reviewer inspects: ${ownerLogin} must approve the current head, then re-run Independent Review.`);
-                    }
-                  }
+                  verdict.blockReasons.push(...evaluateOwnerApproval({
+                    prFileList, lockfileSkip, reviews,
+                    headSha: evidence.pr.headSha,
+                    ownerLogin: process.env.OWNER_APPROVER_LOGIN ||
+                      context.repo.owner,
+                  }));
                 }
                 if (reviewStatus === 'completed') {
                   const comments = await github.paginate(github.rest.issues.listComments, {
                     owner: context.repo.owner, repo: context.repo.repo,
                     issue_number: evidence.pr.number, per_page: 100,
                   });
-                  const comment = comments.find(comment => comment.id === evidence.externalReview.commentId);
-                  const startedAt = Date.parse(context.payload.workflow_run.run_started_at || context.payload.workflow_run.created_at);
-                  const validReview = comment && comment.user?.login === 'github-actions[bot]' &&
-                    Number.isFinite(startedAt) && Date.parse(comment.created_at) >= startedAt &&
-                    /PR Reviewer Guide/i.test(comment.body || '') &&
-                    require('crypto').createHash('sha256').update(comment.body || '').digest('hex') === evidence.externalReview.contentSha256;
-                  if (!validReview) {
-                    verdict.blockReasons.push('Published external-review evidence is missing, changed, stale, or from an unexpected actor.');
-                  }
+                  verdict.blockReasons.push(...evaluatePublishedReview({
+                    comments, evidence,
+                    workflowRun: context.payload.workflow_run,
+                  }));
                 }
               }
             }
