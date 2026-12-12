@@ -105,20 +105,27 @@ function evaluateCoverage({ evidence, reviewStatus, prFileList, loadCoverage }) 
 const touchesGithub = (prFileList) => prFileList.length >= FILE_LIST_LIMIT || prFileList.some(file =>
   [file.filename, file.previous_filename].some(name => name?.startsWith('.github/')));
 
+// Optional per-repo list of files that decide what the required checks run or scan (scanner, lint
+// and test config). A PR that edits one changes the verifier, so it needs the owner like .github/.
+const touchesGateControl = (prFileList, gateControlFiles = []) => gateControlFiles.length > 0 &&
+  prFileList.some(file => [file.filename, file.previous_filename].some(name => name && gateControlFiles.includes(name)));
+
 // A PR that changes .github/ ran its own workflows and review scripts, so its review evidence
 // cannot vouch for itself; lockfile-only PRs are never inspected by a reviewer.
-function needsOwnerApproval({ prFileList, lockfileSkip }) {
-  return lockfileSkip || touchesGithub(prFileList);
+function needsOwnerApproval({ prFileList, lockfileSkip, gateControlFiles }) {
+  return lockfileSkip || touchesGithub(prFileList) || touchesGateControl(prFileList, gateControlFiles);
 }
 
-function evaluateOwnerApproval({ prFileList, lockfileSkip, reviews, ownerLogin, headSha }) {
-  if (!needsOwnerApproval({ prFileList, lockfileSkip })) return [];
+function evaluateOwnerApproval({ prFileList, lockfileSkip, reviews, ownerLogin, headSha, gateControlFiles }) {
+  if (!needsOwnerApproval({ prFileList, lockfileSkip, gateControlFiles })) return [];
   const ownerReview = reviews.filter(review => review.user?.login === ownerLogin &&
     review.state !== 'COMMENTED').pop();
   // An approval only counts from a human account: a bot or org login cannot stand in for the owner.
   if (ownerReview?.state === 'APPROVED' && ownerReview.user?.type === 'User' &&
       ownerReview.commit_id === headSha) return [];
-  return [touchesGithub(prFileList)
+  return [touchesGateControl(prFileList, gateControlFiles) && !touchesGithub(prFileList)
+    ? `This PR changes a scanner/lint/test config that decides what the required checks run (${gateControlFiles.join(', ')}): ${ownerLogin} must approve the current head, then re-run Independent Review.`
+    : touchesGithub(prFileList)
     ? `This PR changes .github/ (workflows or review scripts): ${ownerLogin} must approve the current head, then re-run Independent Review.`
     : `This PR changes only dependency lockfiles, which no reviewer inspects: ${ownerLogin} must approve the current head, then re-run Independent Review.`];
 }
