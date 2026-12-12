@@ -45,12 +45,6 @@ const AUTO_GENERATED_NAMES = new Set([
 ]);
 const AUTO_GENERATED_SUFFIXES = ['.min.js', '.min.css', '.js.map', '.ts.map', '.css.map'];
 
-// Other lockfile formats that may be moved to a filtered destination.
-const ADDITIONAL_LOCKFILE_NAMES = new Set([
-  'npm-shrinkwrap.json', 'Package.resolved', 'Cartfile.resolved',
-  'gradle.lockfile', 'packages.lock.json', 'go.work.sum',
-]);
-
 // [ignore].glob, translated the way fnmatch.translate() does for `vendor/**`.
 const IGNORED_PATH_PATTERNS = [/^vendor\/[\s\S]*$/];
 
@@ -77,17 +71,18 @@ function isReviewablePath(filename) {
   return filterReason(filename) === null;
 }
 
-// Skipped review of a PR touching a lockfile needs a human approver. Treat
-// every .lock and .lockb file conservatively, including dependency-manager variants.
+// No reviewer inspects lockfile content (PR-Agent and OCR both exclude it), so a
+// skipped review of a PR that touches one needs a human approver.
 function isLockfilePath(filename) {
   if (!filename) return false;
   const name = basename(filename);
-  return name.endsWith('.lock') || name.endsWith('.lockb') ||
-    AUTO_GENERATED_NAMES.has(name) || ADDITIONAL_LOCKFILE_NAMES.has(name);
+  return name.endsWith('.lock') || name.endsWith('.lockb') || AUTO_GENERATED_NAMES.has(name) ||
+    ['npm-shrinkwrap.json', 'Package.resolved', 'Cartfile.resolved', 'gradle.lockfile',
+      'packages.lock.json', 'go.work.sum'].includes(name);
 }
 
 // `files` are GitHub pull request file objects: { filename, status }.
-// Removed files can still have reviewable deletion patches.
+// Deleted reviewable files may still have a patch; filtered deletions stay excluded.
 function classifyPrFiles(files) {
   if (!Array.isArray(files)) throw new TypeError('classifyPrFiles expects the GitHub file list');
 
@@ -97,8 +92,9 @@ function classifyPrFiles(files) {
   for (const file of files) {
     const filename = file && file.filename;
     if (!filename || typeof filename !== 'string') throw new Error('Pull request file entry has no filename');
-    changed.push(filename);
     const reason = filterReason(filename);
+    if (file.status === 'removed' && reason !== null) continue;
+    changed.push(filename);
     if (reason === null) reviewable.push(filename);
     else filtered.push({ file: filename, reason });
   }
