@@ -49,6 +49,10 @@ Use when implementation requires multiple meaningful steps or architectural deci
 A useful plan
 ...
 
+## Merge policy
+
+- auto-merge may be enabled, but it must execute only after all required checks, external review evidence, and the binding external approval pass for the current head SHA
+
 <!-- ai-memory:start -->
 ## Long-term memory (ai-memory)
 
